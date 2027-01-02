@@ -2118,9 +2118,17 @@ fn press_pull_moves_the_visible_face_beside_one_on_a_hidden_body() {
 /// A 40 × 40 × 10 plate with a round boss of diameter 10 and height 5 on it, and Press Pull open on
 /// the boss's top.
 fn press_pull_on_a_boss() -> crate::scenario::Harness {
+    let h = press_pull_on_a_boss_after(|_| {});
+    assert_eq!(press_pull_form(&h).1, "2 mm");
+    h
+}
+
+/// [`press_pull_on_a_boss`], with `before` run on the part before Press Pull starts.
+fn press_pull_on_a_boss_after(before: impl FnOnce(&mut crate::scenario::Harness)) -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]})).unwrap();
     h.app.run("solid.cylinder", json!({"base": [0, 0, 10], "diameter": 10, "height": 5, "operation": "join"})).unwrap();
+    before(&mut h);
     h.step(&json!({"call": "ui.view", "params": {"view": "home"}})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
     h.settle();
@@ -2128,7 +2136,7 @@ fn press_pull_on_a_boss() -> crate::scenario::Harness {
     h.frames(2);
     h.step(&json!({"click": {"world": [0, 0, 15]}})).unwrap();
     h.frames(3);
-    assert_eq!(press_pull_form(&h), (true, "2 mm".into(), 1));
+    assert!(matches!(press_pull_form(&h), (true, _, 1)));
     h
 }
 
@@ -2217,6 +2225,96 @@ fn press_pull_cuts_on_with_a_ring_face() {
     let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
     let want = 16000.0 - 21.0 * std::f64::consts::PI * 3.0;
     assert!((volume - want).abs() < 1e-6 * want, "{volume} against {want}");
+}
+
+/// #45744: the cut is a one-sided cut by the distance, whatever Extrude's own window would open
+/// as: "Start in New Body" and the options remembered from the last Extrude don't reach it.
+#[test]
+fn press_pull_cut_is_a_cut_whatever_extrude_would_start_as() {
+    let remember = |h: &mut crate::scenario::Harness, set: fn(&mut Kind)| {
+        h.app.preferences.remember_dialog_values = true;
+        h.app.start("solid.extrude");
+        let mut kind = h.app.dialog.as_ref().unwrap().kind.clone();
+        set(&mut kind);
+        crate::dialogs::keep_applied(&mut h.app, kind, Default::default());
+        crate::dialogs::cancel(&mut h.app);
+    };
+    let cases: [(&str, Box<dyn FnOnce(&mut crate::scenario::Harness)>); 4] = [
+        ("new body", Box::new(|h| h.app.preferences.new_body_default = true)),
+        ("no automatic operation", Box::new(|h| h.app.preferences.auto_operation = false)),
+        (
+            "a join through all remembered",
+            Box::new(move |h| {
+                remember(h, |kind| {
+                    let Kind::Extrude { operation, auto_op, all, thin, .. } = kind else { panic!() };
+                    (*operation, *auto_op, *all, *thin) = (1, false, true, true);
+                })
+            }),
+        ),
+        (
+            "two sides reversed remembered",
+            Box::new(move |h| {
+                remember(h, |kind| {
+                    let Kind::Extrude { direction, .. } = kind else { panic!() };
+                    *direction = crate::dialogs::TWO_SIDES_REVERSED;
+                })
+            }),
+        ),
+    ];
+    for (case, before) in cases {
+        let mut h = press_pull_on_a_boss_after(before);
+        type_distance(&mut h, "-8 mm");
+        swapped(&mut h);
+        assert_eq!(press_pull_form(&h), (false, "-8 mm".into(), 1), "{case}");
+        assert_eq!(h.app.preview.error, None, "{case}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{case}");
+        let measured = h.app.run("inspect.measure", json!({})).unwrap();
+        let expected = 16000.0 - 3.0 * 25.0 * std::f64::consts::PI;
+        assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-3, "{case}: {measured}");
+        assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1, "{case}");
+    }
+}
+
+/// #45744: the window cuts for the faces that were refused. Other faces picked in their place move
+/// if they can.
+#[test]
+fn press_pull_that_cut_moves_another_face_picked_instead() {
+    let mut h = press_pull_on_a_boss();
+    type_distance(&mut h, "-8 mm");
+    swapped(&mut h);
+    assert!(!press_pull_form(&h).0);
+    // The boss's top is taken out of the window and a side of the plate picked in its place.
+    let side = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 0.0, 5.0)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items.clear();
+    d.pick(&h.app.session, side.clone());
+    h.frames(3);
+    swapped(&mut h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![side]);
+    assert_eq!(press_pull_form(&h), (true, "-8 mm".into(), 1));
+    assert_eq!(h.app.preview.error, None);
+}
+
+/// #45744: only a refusal for want of room turns the window to a cut, and only the refusal of the
+/// distance the window has: not one left from before a number still being typed.
+#[test]
+fn press_pull_cuts_only_for_a_face_out_of_room_at_this_distance() {
+    let closes = "invalid input: offset faces: the face would close between its neighbours; keep the distance below 5 mm in magnitude";
+    let other = "not supported yet: offset faces: a blend beside the face can't follow it";
+    for (error, held, cuts) in [(closes, false, true), (closes, true, false), (other, false, false)] {
+        let mut h = press_pull_on_a_boss();
+        let Kind::OffsetFaces { distance } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        *distance = "-8 mm".into();
+        for _ in 0..2 {
+            h.app.preview.error = Some(error.into());
+            h.app.preview.busy = false;
+            h.app.preview.held = held;
+            crate::press_pull::sync(&mut h.app);
+        }
+        assert_eq!(press_pull_form(&h).0, !cuts, "{error} held {held}");
+    }
 }
 
 /// Whether the Press Pull window moves its faces, its distance and how many picks it has.

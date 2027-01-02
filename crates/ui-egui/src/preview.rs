@@ -531,6 +531,9 @@ pub struct PreviewState {
     pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
     /// A preview is being computed.
     pub busy: bool,
+    /// The last [`update`] left the preview as it was, since a number is still being typed (or a
+    /// joint is being driven): `error` is then of the inputs from before.
+    pub held: bool,
     /// Extent of the preview scene.
     pub bounds: Aabb3,
     /// The view command belonging to the currently shown plugin result.
@@ -1553,7 +1556,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         app.preview.clear();
         return;
     }
-    if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
+    app.preview.held = app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx);
+    if app.preview.held {
         return;
     }
     app.preview.ease_placement = app.dialog.as_ref().is_some_and(|d| {

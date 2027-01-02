@@ -1260,9 +1260,10 @@ pub struct Dialog {
     /// Press Pull opened this window in place of another and kept that one's distance, which is then
     /// no start value, whatever it reads.
     pub(crate) distance_kept: bool,
-    /// Press Pull's window went on as a cut (#45744): how far in, in mm, its flat face was refused
-    /// to move. Pushed in less than that, or pulled out, the window moves the face again.
-    pub(crate) cut_past: Option<f64>,
+    /// Press Pull's window went on as a cut (#45744): how far in, in mm, its flat faces were refused
+    /// to move, and those faces. Pushed in less than that, pulled out, or with other faces picked,
+    /// the window moves the faces again.
+    pub(crate) cut_past: Option<(f64, Vec<Sel>)>,
     /// The distance Press Pull's moving window had when it was last looked at: a refusal counts
     /// for the distance only once the preview has had a frame to start on it.
     pub(crate) distance_seen: Option<String>,

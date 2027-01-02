@@ -28,8 +28,20 @@ pub(crate) fn open(app: &mut SolveApp) {
 fn open_as(app: &mut SolveApp, cuts: bool) {
     let empty = app.session.selection.is_empty();
     let command = if !cuts && moves(&app.session, &app.session.selection) { "solid.offset_face" } else { "solid.extrude" };
+    // The cut is the one the distance asks for: what the last Extrude applied and "Start in New
+    // Body" are for an Extrude the user starts, and would make it something else.
+    let kept = (app.preferences.remember_dialog_values, app.preferences.new_body_default);
+    if cuts {
+        (app.preferences.remember_dialog_values, app.preferences.new_body_default) = (false, false);
+    }
     app.start(command);
+    (app.preferences.remember_dialog_values, app.preferences.new_body_default) = kept;
     let Some(d) = &mut app.dialog else { return };
+    if cuts && let Kind::Extrude { operation, auto_op, .. } = &mut d.kind {
+        // A cut, also where the operation is not chosen automatically.
+        *operation = crate::dialogs::OPS.iter().position(|op| *op == "cut").unwrap_or(*operation);
+        *auto_op = false;
+    }
     // Opened by Press Pull, so the dialog says so, whatever was picked (#11705).
     d.press_pull = true;
     if empty && let Some(input) = d.inputs.first_mut() {
@@ -74,7 +86,7 @@ pub(crate) fn sync(app: &mut SolveApp) {
     app.session.selection = picks;
     open_as(app, refused.is_some());
     let Some(d) = &mut app.dialog else { return };
-    d.cut_past = refused;
+    d.cut_past = refused.map(|past| (past, self::picks(d).to_vec()));
     d.preselection = preselection;
     // The same window to the user: it stays where it was dragged.
     d.opened = opened;
@@ -87,8 +99,9 @@ pub(crate) fn sync(app: &mut SolveApp) {
 }
 
 /// How far in, in mm, the Press Pull window's flat faces were refused to move, when its preview
-/// refused the distance it has. The refusal counts once the distance has stood for a frame, so the
-/// preview has started on it: until then the error shown may be an earlier distance's.
+/// refused the distance it has for want of room ([`OUT_OF_ROOM`]). The refusal counts once the
+/// distance has stood for a frame, so the preview has started on it, and not while the preview is
+/// held for a number being typed: until then the error shown may be an earlier distance's.
 fn refused_inward(app: &mut SolveApp) -> Option<f64> {
     let d = app.dialog.as_mut().filter(|d| d.press_pull && d.editing.is_none())?;
     let Kind::OffsetFaces { distance } = &d.kind else {
@@ -98,7 +111,7 @@ fn refused_inward(app: &mut SolveApp) -> Option<f64> {
     let distance = distance.clone();
     let stood = d.distance_seen.as_deref() == Some(distance.as_str());
     d.distance_seen = Some(distance.clone());
-    if !stood || app.applying.is_some() || app.preview.busy || app.preview.error.is_none() {
+    if !stood || app.applying.is_some() || app.preview.busy || app.preview.held || !app.preview.error.as_deref().is_some_and(out_of_room) {
         return None;
     }
     let mm = crate::length_input::eval(&app.session.doc, &distance, ValueKind::Length).ok()?;
@@ -106,10 +119,28 @@ fn refused_inward(app: &mut SolveApp) -> Option<f64> {
     (mm < -1e-9 && moves(&app.session, picks(d))).then_some(-mm)
 }
 
-/// Whether a Press Pull window that went on as a cut stays one: its distance still reaches as far
-/// in as the move was refused at. A distance that does not read (one being typed) changes nothing.
+/// The words of Offset Face's refusals that say a flat face has no room to move that far in
+/// (`kernel-solidcore`'s `offset_backend`). Its other refusals (a blend that can't follow, geometry
+/// not supported yet) are shown as they are: a cut of the outline is not what was asked for there.
+const OUT_OF_ROOM: [&str; 4] = [
+    "the face would close between its neighbours",
+    "the face may move in too far",
+    "the face would move past the curved face beside it",
+    "nothing is left of the body when its faces move in that far",
+];
+
+fn out_of_room(error: &str) -> bool {
+    OUT_OF_ROOM.iter().any(|words| error.contains(words))
+}
+
+/// Whether a Press Pull window that went on as a cut stays one: it has the faces that were refused,
+/// and its distance still reaches as far in as they were refused at. A distance that does not read
+/// (one being typed) changes nothing.
 fn still_cuts(app: &SolveApp, d: &Dialog) -> bool {
-    let (Some(past), Kind::Extrude { distance, direction, .. }) = (d.cut_past, &d.kind) else { return false };
+    let (Some((past, faces)), Kind::Extrude { distance, direction, .. }) = (&d.cut_past, &d.kind) else { return false };
+    if faces != picks(d) {
+        return false;
+    }
     let sign = if matches!(*direction, 1 | TWO_SIDES_REVERSED) { -1.0 } else { 1.0 };
-    crate::length_input::eval(&app.session.doc, distance, ValueKind::Length).map_or(true, |mm| mm * sign <= 1e-9 - past)
+    crate::length_input::eval(&app.session.doc, distance, ValueKind::Length).map_or(true, |mm| mm * sign <= 1e-9 - *past)
 }
